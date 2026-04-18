@@ -1,0 +1,11 @@
+[project]
+name = "discord-threads-bot"
+version = "0.1.0"
+description = "Discord bot that generates rich previews for Threads posts"
+requires-python = ">=3.11"
+dependencies = [
+    "discord.py>=2.4.0",
+    "playwright>=1.44.0",
+    "python-dotenv>=1.0.0",
+    "httpx>=0.27.0",
+]
