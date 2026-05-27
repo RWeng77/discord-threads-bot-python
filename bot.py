@@ -14,14 +14,16 @@ load_dotenv()
 # Constants
 # ============================================================
 
-# Matches threads.net and threads.com post URLs, including optional query parameters.
 THREADS_REGEX = re.compile(
     r'https?://(www\.)?threads\.(net|com)/@[^\s/]+/post/[a-zA-Z0-9_\-]+(\?[^\s]*)?'
 )
 
 GOTO_TIMEOUT_MS = 8000
-META_WAIT_TIMEOUT_MS = 1500
 VIDEO_DOWNLOAD_LIMIT = 8 * 1024 * 1024  # 8 MB — Discord attachment limit
+MAX_CONCURRENT_SCRAPES = 3
+# Max time (seconds) to poll for a video URL after detecting video elements.
+VIDEO_POLL_TIMEOUT = 3.0
+VIDEO_POLL_INTERVAL = 0.5
 
 USER_AGENT = (
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
@@ -42,19 +44,18 @@ client = discord.Client(intents=intents)
 
 _playwright = None
 _browser = None
+_browser_lock = asyncio.Lock()
+_scrape_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SCRAPES)
 
 
 async def ensure_browser():
-    """
-    Returns the shared Chromium browser instance, launching it if necessary.
-    Automatically relaunches if the previous instance has disconnected.
-    """
     global _playwright, _browser
-    if _playwright is None:
-        _playwright = await async_playwright().start()
-    if _browser is None or not _browser.is_connected():
-        _browser = await _playwright.chromium.launch(headless=True)
-    return _browser
+    async with _browser_lock:
+        if _playwright is None:
+            _playwright = await async_playwright().start()
+        if _browser is None or not _browser.is_connected():
+            _browser = await _playwright.chromium.launch(headless=True)
+        return _browser
 
 
 # ============================================================
@@ -67,26 +68,6 @@ _SCRAPE_JS = """
         const el = document.head.querySelector(`meta[${attribute}="${name}"]`);
         return el?.getAttribute('content')?.trim() || null;
     };
-
-    const getBestSrc = (img) => {
-        if (img.srcset) {
-            const candidates = img.srcset.split(',')
-                .map(s => { const p = s.trim().split(/\\s+/); return { url: p[0], w: parseInt(p[1]) || 0 }; })
-                .filter(c => c.url.startsWith('http'))
-                .sort((a, b) => b.w - a.w);
-            if (candidates.length > 0) return candidates[0].url;
-        }
-        return img.currentSrc || img.src || img.getAttribute('src') || null;
-    };
-
-    const viewportHeight = window.innerHeight;
-    const container = document.querySelector('article') || document.body;
-    const candidateImages = Array.from(container.querySelectorAll('img')).filter(img => {
-        const rect = img.getBoundingClientRect();
-        if (rect.top >= viewportHeight) return false;
-        const src = getBestSrc(img);
-        return src && rect.width >= 160 && rect.height >= 160;
-    });
 
     const candidateVideos = Array.from(document.querySelectorAll('video'));
     const videoPlayerMarkers = Array.from(document.querySelectorAll('[role="group"], [aria-label]'))
@@ -114,101 +95,68 @@ _SCRAPE_JS = """
             getMeta('name', 'twitter:player:stream') ||
             (candidateVideos[0]?.getAttribute('src')) ||
             null,
-        images: candidateImages.map(getBestSrc).filter(Boolean),
         videoCount: Math.max(
             candidateVideos.length,
             videoPlayerMarkers.length > 0 ? 1 : 0,
         ),
-        metaTagCount: document.head.querySelectorAll('meta').length,
     };
 }
 """
 
-_RETRY_JS = """
-() => {
-    const getMeta = (attribute, name) => {
-        const el = document.head.querySelector(`meta[${attribute}="${name}"]`);
-        return el?.getAttribute('content')?.trim() || null;
-    };
-    return {
-        video:
-            getMeta('property', 'og:video') ||
-            getMeta('property', 'og:video:url') ||
-            null,
-    };
-}
-"""
+
+async def _block_resources(route):
+    await route.abort()
 
 
 async def scrape_threads(url: str) -> dict:
-    """
-    Navigates to a Threads post URL using a headless Chromium browser,
-    extracts post metadata (author, description, images, video), and
-    intercepts the underlying MP4 CDN request if present.
+    async with _scrape_semaphore:
+        b = await ensure_browser()
+        context = await b.new_context(user_agent=USER_AGENT)
 
-    Strategy:
-      1. Wait for domcontentloaded (fast initial parse).
-      2. Race a networkidle state against a fixed timeout to allow
-         React to populate Open Graph meta tags without blocking indefinitely.
-      3. If a video element is detected but no URL is resolved, perform
-         one additional wait-and-retry cycle.
-    """
-    b = await ensure_browser()
-    context = await b.new_context(user_agent=USER_AGENT)
+        video_urls: list[str] = []
 
-    intercepted_video_url = None
+        async def intercept_video(route):
+            video_urls.append(route.request.url)
+            await route.abort()
 
-    async def handle_mp4(route):
-        nonlocal intercepted_video_url
-        if not intercepted_video_url:
-            intercepted_video_url = route.request.url
-            print(f'[threads] MP4 intercepted: {intercepted_video_url[:80]}...')
-        await route.abort()
+        await context.route(
+            re.compile(r'\.mp4(\?|$)', re.IGNORECASE),
+            intercept_video,
+        )
+        await context.route(
+            re.compile(r'\.(png|jpg|jpeg|gif|webp|svg|woff2?|ttf|otf|css)(\?.*)?$', re.IGNORECASE),
+            _block_resources,
+        )
 
-    # Intercept MP4 requests to capture the CDN URL without downloading the asset.
-    await context.route('**/*.mp4**', handle_mp4)
-
-    # Block non-essential resources to reduce page load time.
-    await context.route(
-        re.compile(r'\.(png|jpg|jpeg|gif|webp|svg|woff2?|ttf|otf|css)(\?.*)?$', re.IGNORECASE),
-        lambda route, _req: route.abort(),
-    )
-
-    page = await context.new_page()
-    try:
-        await page.goto(url, wait_until='domcontentloaded', timeout=GOTO_TIMEOUT_MS)
-
-        # Allow additional time for React to hydrate and inject Open Graph meta tags.
+        page = await context.new_page()
         try:
-            await asyncio.wait_for(
-                page.wait_for_load_state('networkidle'),
-                timeout=META_WAIT_TIMEOUT_MS / 1000,
-            )
-        except (asyncio.TimeoutError, Exception):
-            pass
+            await page.goto(url, wait_until='domcontentloaded', timeout=GOTO_TIMEOUT_MS)
 
-        metadata: dict = await page.evaluate(_SCRAPE_JS)
+            # Wait for React to inject OG meta tags instead of a fixed networkidle timeout.
+            try:
+                await page.wait_for_selector(
+                    'meta[property="og:title"][content]', timeout=3000,
+                )
+            except Exception:
+                pass
 
-        # If a video is present in the DOM but no URL has been resolved yet,
-        # perform one additional read after a short delay.
-        if (
-            not metadata.get('video')
-            and metadata.get('videoCount', 0) > 0
-            and not intercepted_video_url
-        ):
-            print('[threads] Video element detected without URL; retrying after 1500ms')
-            await asyncio.sleep(1.5)
-            retry_meta: dict = await page.evaluate(_RETRY_JS)
-            if retry_meta.get('video'):
-                metadata['video'] = retry_meta['video']
+            metadata: dict = await page.evaluate(_SCRAPE_JS)
 
-        # Resolve final video URL: prefer meta tag source, then fall back to intercepted CDN URL.
-        metadata['finalVideoUrl'] = metadata.get('video') or intercepted_video_url or None
-        return metadata
+            # Only wait for video if video elements were detected but no URL yet.
+            if metadata.get('videoCount', 0) > 0 and not video_urls and not metadata.get('video'):
+                await page.evaluate('window.scrollTo(0, document.body.scrollHeight / 2)')
+                elapsed = 0.0
+                while not video_urls and elapsed < VIDEO_POLL_TIMEOUT:
+                    await asyncio.sleep(VIDEO_POLL_INTERVAL)
+                    elapsed += VIDEO_POLL_INTERVAL
 
-    finally:
-        await page.close()
-        await context.close()
+            # Prefer intercepted CDN URL (actual video file) over og:video meta tag.
+            metadata['finalVideoUrl'] = (video_urls[0] if video_urls else None) or metadata.get('video') or None
+            return metadata
+
+        finally:
+            await page.close()
+            await context.close()
 
 
 # ============================================================
@@ -220,9 +168,9 @@ async def on_ready():
     print(f'[bot] Logged in as {client.user}')
     try:
         await ensure_browser()
-        print('[bot] Browser launched successfully')
+        print('[bot] Browser ready')
     except Exception as e:
-        print(f'[bot] Failed to launch browser: {e}')
+        print(f'[bot] Browser launch failed: {e}')
 
 
 @client.event
@@ -235,12 +183,12 @@ async def on_message(message: discord.Message):
         return
 
     original_url = match.group(0)
+    has_more_urls = THREADS_REGEX.search(message.content, match.end()) is not None
 
-    # Strip query parameters and normalize domain to www.threads.net.
     target_url = re.sub(r'\?.*$', '', original_url)
     target_url = re.sub(r'(www\.)?threads\.(net|com)', 'www.threads.net', target_url)
 
-    # Suppress Discord's native link unfurl to avoid duplicate previews.
+    suppress_task = None
     me = message.guild.me if message.guild else None
     if me and message.channel.permissions_for(me).manage_messages:
         async def suppress():
@@ -249,23 +197,24 @@ async def on_message(message: discord.Message):
                 await message.suppress_embeds(True)
             except Exception:
                 pass
-        asyncio.create_task(suppress())
+        suppress_task = asyncio.create_task(suppress())
 
-    reaction = None
+    reacted = False
     try:
-        reaction = await message.add_reaction('\u23f3')
+        await message.add_reaction('⏳')
+        reacted = True
     except Exception:
         pass
 
     try:
-        print(f'[threads] Scraping: {target_url}')
+        print(f'[scrape] {target_url}')
         data = await scrape_threads(target_url)
-        print(
-            f'[threads] Result: author={data.get("author")}, '
-            f'videoCount={data.get("videoCount")}, '
-            f'hasVideo={bool(data.get("finalVideoUrl"))}, '
-            f'imageCount={len(data.get("images", []))}'
-        )
+
+        author = data.get('author') or 'unknown'
+        has_video = bool(data.get('finalVideoUrl'))
+        has_image = bool(data.get('image'))
+        media = 'video' if has_video else ('image' if has_image else 'text')
+        print(f'[scrape] done | author={author} | type={media}')
 
         embed = discord.Embed(color=0x000000, url=target_url)
         embed.set_footer(
@@ -283,53 +232,69 @@ async def on_message(message: discord.Message):
                 desc = desc[:497] + '...'
             embed.description = desc
 
-        # Embed the post image only when no video is present, to avoid layout conflicts.
-        images: list = data.get('images') or []
-        first_image = images[0] if images else data.get('image')
-        if first_image and not data.get('finalVideoUrl'):
-            embed.set_image(url=first_image)
+        if data.get('image'):
+            if data.get('finalVideoUrl'):
+                embed.set_thumbnail(url=data['image'])
+            else:
+                embed.set_image(url=data['image'])
 
-        # Locate or create a Webhook for this channel to send the preview
-        # under the original author's display name and avatar.
         webhook = None
+        thread_kwarg = {}
         if message.guild:
             try:
-                webhooks = await message.channel.webhooks()
+                if isinstance(message.channel, discord.Thread):
+                    thread_kwarg['thread'] = message.channel
+                    webhook_channel = message.channel.parent
+                else:
+                    webhook_channel = message.channel
+
+                webhooks = await webhook_channel.webhooks()
                 webhook = next(
                     (w for w in webhooks if w.user and w.user.id == client.user.id),
                     None,
                 )
                 if not webhook:
                     avatar_bytes = await client.user.display_avatar.read()
-                    webhook = await message.channel.create_webhook(
+                    webhook = await webhook_channel.create_webhook(
                         name='Threads Preview',
                         avatar=avatar_bytes,
                     )
             except Exception as e:
-                print(f'[bot] Failed to create or fetch webhook: {e}')
+                print(f'[bot] webhook error: {e}')
 
-        # Replace the original URL with the clean canonical URL.
-        # Wrapping in angle brackets prevents Discord from generating a second unfurl.
         final_content = message.content.replace(original_url, f'<{target_url}>').strip()
 
-        # Download the video and attach it as a file so Discord renders a native video player.
         files: list[discord.File] = []
         if data.get('finalVideoUrl'):
             try:
-                async with httpx.AsyncClient(follow_redirects=True, timeout=30) as http:
-                    resp = await http.get(data['finalVideoUrl'])
-                    content_length = int(resp.headers.get('content-length', 0))
-                    if resp.is_success and content_length <= VIDEO_DOWNLOAD_LIMIT:
-                        files.append(
-                            discord.File(io.BytesIO(resp.content), filename='threads_video.mp4')
-                        )
-                        print(f'[threads] Video attached ({len(resp.content) // 1024} KB)')
-                    else:
-                        # Exceeds the upload limit; fall back to a hyperlink.
-                        print(f'[threads] Video exceeds limit ({content_length} bytes); falling back to link')
-                        final_content += f'\n[View video]({data["finalVideoUrl"]})'
+                video_headers = {
+                    'User-Agent': USER_AGENT,
+                    'Referer': 'https://www.threads.net/',
+                }
+                async with httpx.AsyncClient(follow_redirects=True, timeout=30, headers=video_headers) as http:
+                    async with http.stream('GET', data['finalVideoUrl']) as resp:
+                        content_length = int(resp.headers.get('content-length', 0))
+                        if not resp.is_success or (content_length > 0 and content_length > VIDEO_DOWNLOAD_LIMIT):
+                            print(f'[video] too large ({content_length // 1024} KB) | fallback=link')
+                            final_content += f'\n[View video]({data["finalVideoUrl"]})'
+                        else:
+                            chunks = []
+                            total = 0
+                            async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+                                total += len(chunk)
+                                if total > VIDEO_DOWNLOAD_LIMIT:
+                                    break
+                                chunks.append(chunk)
+                            if total <= VIDEO_DOWNLOAD_LIMIT:
+                                files.append(
+                                    discord.File(io.BytesIO(b''.join(chunks)), filename='threads_video.mp4')
+                                )
+                                print(f'[video] attached ({total // 1024} KB)')
+                            else:
+                                print(f'[video] too large ({total // 1024} KB) | fallback=link')
+                                final_content += f'\n[View video]({data["finalVideoUrl"]})'
             except Exception as e:
-                print(f'[threads] Video download failed: {e}')
+                print(f'[video] download failed: {e} | fallback=link')
                 final_content += f'\n[View video]({data["finalVideoUrl"]})'
 
         send_kwargs = dict(
@@ -339,29 +304,37 @@ async def on_message(message: discord.Message):
         )
 
         if webhook:
-            # Send via Webhook to impersonate the original message author.
+            if suppress_task:
+                suppress_task.cancel()
+
             member = message.guild.get_member(message.author.id)
             display_name = member.display_name if member else message.author.name
             await webhook.send(
                 **send_kwargs,
+                **thread_kwarg,
                 username=display_name,
                 avatar_url=message.author.display_avatar.url,
             )
-            await message.delete()
+            print(f'[bot] sent via webhook | channel={message.channel}')
+            if not has_more_urls:
+                try:
+                    await message.delete()
+                except Exception as e:
+                    print(f'[bot] delete failed: {e}')
         else:
-            # Fall back to a standard bot reply if Webhook access is unavailable.
             await message.reply(**send_kwargs, mention_author=False)
+            print(f'[bot] sent via reply | channel={message.channel}')
 
     except Exception as err:
-        print(f'[bot] Scrape failed: {err}')
+        print(f'[bot] scrape failed: {err}')
         try:
             await message.reply(content=target_url, mention_author=False)
         except Exception:
             pass
     finally:
-        if reaction:
+        if reacted:
             try:
-                await message.remove_reaction('\u23f3', client.user)
+                await message.remove_reaction('⏳', client.user)
             except Exception:
                 pass
 
@@ -371,8 +344,20 @@ async def on_message(message: discord.Message):
 # ============================================================
 
 async def main():
-    async with client:
-        await client.start(os.environ['DISCORD_TOKEN'])
+    token = os.environ.get('DISCORD_TOKEN')
+    if not token:
+        raise SystemExit(
+            'DISCORD_TOKEN environment variable is required. '
+            'Copy .env.example to .env and fill it in.'
+        )
+    try:
+        async with client:
+            await client.start(token)
+    finally:
+        if _browser:
+            await _browser.close()
+        if _playwright:
+            await _playwright.stop()
 
 
 if __name__ == '__main__':

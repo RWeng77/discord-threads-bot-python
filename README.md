@@ -4,8 +4,6 @@
 
 自動偵測 Discord 訊息中的 Threads 連結，使用 headless browser 爬取貼文內容（文字、圖片、影片），並透過 Webhook 以原發文者的名義發出預覽訊息，同時刪除原始訊息
 
-這是 [JS 版機機人](https://github.com/RWeng77/discord-threads-bot) 的 Python 版，使用 `uv` 
-
 ## 功能
 
 - 偵測 `threads.net` / `threads.com` 貼文連結
